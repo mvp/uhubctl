@@ -38,17 +38,24 @@ $(warning pkg-config not found; consider installing pkgconf.)
 endif
 
 PROGRAM = uhubctl
+LIBRARY = libuhubctl.a
 
 .PHONY: all install clean
 
 all: $(PROGRAM)
 
-$(PROGRAM): $(PROGRAM).c
+$(PROGRAM): $(PROGRAM).c $(PROGRAM).h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $@.c -o $@ $(LDFLAGS)
+
+uhubctl-lib.o: $(PROGRAM).c $(PROGRAM).h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DUHUBCTL_LIBRARY -c $(PROGRAM).c -o $@
+
+$(LIBRARY): uhubctl-lib.o
+	$(AR) rcs $@ $^
 
 install:
 	$(INSTALL_DIR) $(DESTDIR)$(sbindir)
 	$(INSTALL_PROGRAM) $(PROGRAM) $(DESTDIR)$(sbindir)
 
 clean:
-	$(RM) $(PROGRAM).o $(PROGRAM).dSYM $(PROGRAM)
+	$(RM) $(PROGRAM).o $(PROGRAM).dSYM $(PROGRAM) uhubctl-lib.o $(LIBRARY)
