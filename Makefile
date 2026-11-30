@@ -21,9 +21,16 @@ ifeq ($(GIT_VERSION),)
 endif
 CFLAGS += -DPROGRAM_VERSION=\"$(GIT_VERSION)\"
 
+# Windows build (MSYS2/MinGW, native or cross-compiling)
+ifneq (,$(findstring mingw,$(shell $(CC) -dumpmachine)))
+	WINDOWS := 1
+endif
+
 # Use hardening options on Linux
 ifeq ($(UNAME_S),Linux)
+ifndef WINDOWS
 	LDFLAGS += -Wl,-zrelro,-znow
+endif
 endif
 
 # Use pkg-config if available
@@ -35,6 +42,10 @@ else
 $(warning pkg-config not found; consider installing pkgconf.)
 	CFLAGS += -I/usr/include/libusb-1.0
 	LDFLAGS += -lusb-1.0
+endif
+
+ifdef WINDOWS
+	LDFLAGS += -lcfgmgr32
 endif
 
 PROGRAM = uhubctl
@@ -51,4 +62,4 @@ install:
 	$(INSTALL_PROGRAM) $(PROGRAM) $(DESTDIR)$(sbindir)
 
 clean:
-	$(RM) $(PROGRAM).o $(PROGRAM).dSYM $(PROGRAM)
+	$(RM) $(PROGRAM).o $(PROGRAM).dSYM $(PROGRAM) $(PROGRAM).exe

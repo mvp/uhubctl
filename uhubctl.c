@@ -24,6 +24,9 @@
 #include <windows.h>
 #include <io.h>
 #include <process.h>
+#include <initguid.h>
+#include <devpkey.h>
+#include <cfgmgr32.h>
 #define strcasecmp _stricmp
 #define strncasecmp _strnicmp
 #else
@@ -468,6 +471,209 @@ static int get_port_numbers(libusb_device *dev, uint8_t *buf, uint8_t bufsize)
     return pcount;
 }
 
+
+/*
+ * Hub access.
+ *
+ * Hub class requests are sent with hub_open(), hub_control() and hub_close().
+ * Everywhere except Windows these are plain libusb calls.
+ *
+ * On Windows, libusb cannot open USB hubs (they are owned by usbhub3.sys,
+ * not winusb.sys), so requests go through VirtualHere's signed hub filter
+ * driver instead (vhfilter.sys, installed with `vhfilter.exe --install-filter`).
+ * Its control device \\.\vhfilter takes one IOCTL that passes a control
+ * transfer to the default pipe of a hub, selected by its device instance path.
+ * libusb is still used for enumeration: each libusb hub is matched to a
+ * filtered hub instance by vid:pid and by the port chain from the Windows
+ * LocationPaths property.
+ */
+
+#if defined(_WIN32)
+
+#define VH_IOCTL_CONTROL_TRANSFER 0x220002
+
+/* Request and reply of VH_IOCTL_CONTROL_TRANSFER (0x414 bytes + data) */
+#pragma pack(push, 1)
+struct vh_request {
+    WCHAR    path[512];     /* hub device instance path, e.g. USB\VID_2109&PID_0817\8&2e38141b&0&3 */
+    uint8_t  setup[8];      /* USB setup packet */
+    ULONG    length;        /* out: bytes transferred */
+    LONG     ntstatus;      /* out: NTSTATUS */
+    LONG     urb_status;    /* out: USBD_STATUS */
+    uint8_t  data[1024];    /* IN or OUT data stage */
+};
+#pragma pack(pop)
+
+typedef struct vh_hub {
+    WCHAR path[512];
+    int vid;
+    int pid;
+    uint8_t port_numbers[MAX_HUB_CHAIN];
+    int pn_len;
+} hub_handle;
+
+#define VH_MAX_HUBS 128
+static hub_handle vh_hubs[VH_MAX_HUBS];
+static int vh_count = -1;  /* -1: not loaded yet */
+static HANDLE vh_device = INVALID_HANDLE_VALUE;
+
+/* Port chain below the root hub, from LocationPaths "...#USBROOT(0)#USB(2)#USB(3)" */
+static int vh_port_chain(DEVINST inst, uint8_t* buf, int bufsize)
+{
+    WCHAR loc[2048];
+    ULONG size = sizeof(loc);
+    DEVPROPTYPE type;
+    int n = 0;
+    if (CM_Get_DevNode_PropertyW(inst, &DEVPKEY_Device_LocationPaths, &type,
+                                 (PBYTE)loc, &size, 0) != CR_SUCCESS)
+        return -1;
+    /* first string of the REG_MULTI_SZ is enough */
+    WCHAR* p = wcsstr(loc, L"#USBROOT(");
+    if (p == NULL)
+        return -1;
+    while ((p = wcsstr(p + 1, L"#USB(")) != NULL && n < bufsize) {
+        buf[n++] = (uint8_t)wcstol(p + 5, NULL, 10);
+    }
+    return n;
+}
+
+/* List the hubs that the vhfilter driver is attached to */
+static void vh_load_hubs(void)
+{
+    ULONG size = 0;
+    ULONG flags = CM_GETIDLIST_FILTER_SERVICE | CM_GETIDLIST_FILTER_PRESENT | CM_GETIDLIST_DONOTGENERATE;
+    vh_count = 0;
+    if (CM_Get_Device_ID_List_SizeW(&size, L"vhfilter", flags) != CR_SUCCESS || size == 0)
+        return;
+    WCHAR* list = calloc(size, sizeof(WCHAR));
+    if (list == NULL)
+        return;
+    if (CM_Get_Device_ID_ListW(L"vhfilter", list, size, flags) == CR_SUCCESS) {
+        WCHAR* id;
+        for (id = list; *id && vh_count < VH_MAX_HUBS; id += wcslen(id) + 1) {
+            hub_handle* h = &vh_hubs[vh_count];
+            DEVINST inst;
+            if (swscanf(id, L"USB\\VID_%4x&PID_%4x", (unsigned*)&h->vid, (unsigned*)&h->pid) != 2)
+                continue;  /* root hubs and others */
+            if (wcslen(id) >= 512)
+                continue;
+            wcscpy(h->path, id);
+            if (CM_Locate_DevNodeW(&inst, id, CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS)
+                continue;
+            h->pn_len = vh_port_chain(inst, h->port_numbers, sizeof(h->port_numbers));
+            if (h->pn_len >= 0)
+                vh_count++;
+        }
+    }
+    free(list);
+}
+
+static int hub_open(struct libusb_device *dev, hub_handle **devh)
+{
+    struct libusb_device_descriptor desc;
+    uint8_t pn[MAX_HUB_CHAIN];
+    int i;
+    *devh = NULL;
+    if (vh_device == INVALID_HANDLE_VALUE) {
+        vh_device = CreateFileW(L"\\\\.\\vhfilter", GENERIC_READ | GENERIC_WRITE,
+                                0, NULL, OPEN_EXISTING, 0, NULL);
+        if (vh_device == INVALID_HANDLE_VALUE)
+            return LIBUSB_ERROR_NOT_SUPPORTED;  /* vhfilter driver is not installed */
+    }
+    if (vh_count < 0)
+        vh_load_hubs();
+    if (libusb_get_device_descriptor(dev, &desc))
+        return LIBUSB_ERROR_NOT_FOUND;
+    int pn_len = get_port_numbers(dev, pn, sizeof(pn));
+    for (i = 0; i < vh_count; i++) {
+        hub_handle* h = &vh_hubs[i];
+        if (h->vid == desc.idVendor && h->pid == desc.idProduct &&
+            h->pn_len == pn_len && memcmp(h->port_numbers, pn, pn_len) == 0)
+        {
+            /* Same vid:pid on the same port chain of two host controllers
+             * is ambiguous (bus numbers are not matched): refuse rather than guess. */
+            if (*devh) {
+                *devh = NULL;
+                return LIBUSB_ERROR_NOT_FOUND;
+            }
+            *devh = h;
+        }
+    }
+    return *devh ? 0 : LIBUSB_ERROR_NOT_FOUND;
+}
+
+static void hub_close(hub_handle *devh)
+{
+    (void)devh;
+}
+
+/* Same contract as libusb_control_transfer() */
+static int hub_control(hub_handle *devh, uint8_t request_type, uint8_t request,
+                       uint16_t value, uint16_t index, unsigned char *data,
+                       uint16_t length, unsigned int timeout)
+{
+    static struct vh_request req;
+    DWORD got = 0;
+    (void)timeout;  /* the driver uses a fixed 3 second timeout */
+    if (devh == NULL || length > sizeof(req.data))
+        return LIBUSB_ERROR_INVALID_PARAM;
+    memset(&req, 0, sizeof(req));
+    wcscpy(req.path, devh->path);
+    req.setup[0] = request_type;
+    req.setup[1] = request;
+    req.setup[2] = value & 0xFF;
+    req.setup[3] = value >> 8;
+    req.setup[4] = index & 0xFF;
+    req.setup[5] = index >> 8;
+    req.setup[6] = length & 0xFF;
+    req.setup[7] = length >> 8;
+    if (!(request_type & LIBUSB_ENDPOINT_IN) && length)
+        memcpy(req.data, data, length);
+    if (!DeviceIoControl(vh_device, VH_IOCTL_CONTROL_TRANSFER, &req, sizeof(req),
+                         &req, sizeof(req), &got, NULL) ||
+        req.ntstatus < 0 || req.urb_status != 0)
+    {
+        errno = EIO;
+        return LIBUSB_ERROR_IO;
+    }
+    if (req.length > length)
+        req.length = length;
+    if (request_type & LIBUSB_ENDPOINT_IN)
+        memcpy(data, req.data, req.length);
+    return req.length;
+}
+
+/* Container ID from the BOS descriptor, as a hex string (empty if none) */
+static void hub_get_container_id(hub_handle *devh, char *out)
+{
+    unsigned char bos[512];
+    int len = hub_control(devh, LIBUSB_ENDPOINT_IN, LIBUSB_REQUEST_GET_DESCRIPTOR,
+                          LIBUSB_DT_BOS << 8, 0, bos, sizeof(bos), USB_CTRL_GET_TIMEOUT);
+    int pos = 5;  /* skip BOS header */
+    *out = 0;
+    while (pos + 20 <= len && bos[pos] >= 3) {
+        if (bos[pos + 1] == LIBUSB_DT_DEVICE_CAPABILITY &&
+            bos[pos + 2] == LIBUSB_BT_CONTAINER_ID && bos[pos] >= 20)
+        {
+            int i;
+            for (i = 0; i < 16; i++) {
+                sprintf(out + i*2, "%02x", bos[pos + 4 + i]);
+            }
+            return;
+        }
+        pos += bos[pos];
+    }
+}
+
+#else
+
+typedef struct libusb_device_handle hub_handle;
+#define hub_open    libusb_open
+#define hub_close   libusb_close
+#define hub_control libusb_control_transfer
+
+#endif
+
 /*
  * get USB hub properties.
  * most hub_info fields are filled, except for description.
@@ -478,7 +684,7 @@ static int get_hub_info(struct libusb_device *dev, struct hub_info *info)
 {
     int rc = 0;
     int len = 0;
-    struct libusb_device_handle *devh = NULL;
+    hub_handle *devh = NULL;
     unsigned char buf[LIBUSB_DT_HUB_NONVAR_SIZE + 2 + 3] = {0};
     struct usb_hub_descriptor *uhd = (struct usb_hub_descriptor *)buf;
     int minlen = LIBUSB_DT_HUB_NONVAR_SIZE + 2;
@@ -491,9 +697,9 @@ static int get_hub_info(struct libusb_device *dev, struct hub_info *info)
     int bcd_usb = desc.bcdUSB;
     int desc_type = bcd_usb >= USB_SS_BCD ? LIBUSB_DT_SUPERSPEED_HUB
                                           : LIBUSB_DT_HUB;
-    rc = libusb_open(dev, &devh);
+    rc = hub_open(dev, &devh);
     if (rc == 0) {
-        len = libusb_control_transfer(devh,
+        len = hub_control(devh,
             LIBUSB_ENDPOINT_IN | LIBUSB_REQUEST_TYPE_CLASS
                                | LIBUSB_RECIPIENT_DEVICE, /* hub status */
             LIBUSB_REQUEST_GET_DESCRIPTOR,
@@ -528,6 +734,9 @@ static int get_hub_info(struct libusb_device *dev, struct hub_info *info)
 
             /* Get container_id: */
             memset(info->container_id, 0, sizeof(info->container_id));
+#if defined(_WIN32)
+            hub_get_container_id(devh, info->container_id);
+#else
             struct libusb_bos_descriptor *bos;
             rc = libusb_get_bos_descriptor(devh, &bos);
             if (rc == 0) {
@@ -563,6 +772,7 @@ static int get_hub_info(struct libusb_device *dev, struct hub_info *info)
                     strcpy(info->container_id, "5cf3ee30d5074925b001802d79434c30");
                 }
             }
+#endif
 
             /* Logical Power Switching Mode */
             int lpsm = uhd->wHubCharacteristics[0] & HUB_CHAR_LPSM;
@@ -601,7 +811,7 @@ static int get_hub_info(struct libusb_device *dev, struct hub_info *info)
         } else {
             rc = len;
         }
-        libusb_close(devh);
+        hub_close(devh);
     }
     return rc;
 }
@@ -613,14 +823,14 @@ static int get_hub_info(struct libusb_device *dev, struct hub_info *info)
  * In case of error, returns -1 (inspect errno for more information).
  */
 
-static int get_port_status(struct libusb_device_handle *devh, int port)
+static int get_port_status(hub_handle *devh, int port)
 {
     int rc;
     struct usb_port_status ust;
     if (devh == NULL)
         return -1;
 
-    rc = libusb_control_transfer(devh,
+    rc = hub_control(devh,
         LIBUSB_ENDPOINT_IN | LIBUSB_REQUEST_TYPE_CLASS
                            | LIBUSB_RECIPIENT_OTHER, /* port status */
         LIBUSB_REQUEST_GET_STATUS, 0,
@@ -703,7 +913,7 @@ static int set_port_status_linux(struct libusb_device_handle *devh, struct hub_i
  * Returns >= 0 on success.
  */
 
-static int set_port_status_libusb(struct libusb_device_handle *devh, int port, int on)
+static int set_port_status_libusb(hub_handle *devh, int port, int on)
 {
     int rc = 0;
     int request = on ? LIBUSB_REQUEST_SET_FEATURE
@@ -711,7 +921,7 @@ static int set_port_status_libusb(struct libusb_device_handle *devh, int port, i
     int repeat = on ? 1 : opt_repeat;
 
     while (repeat-- > 0) {
-        rc = libusb_control_transfer(devh,
+        rc = hub_control(devh,
             LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_OTHER,
             request, USB_PORT_FEAT_POWER,
             port, NULL, 0, USB_CTRL_GET_TIMEOUT
@@ -733,7 +943,7 @@ static int set_port_status_libusb(struct libusb_device_handle *devh, int port, i
  * Return >= 0 on success.
  */
 
-static int set_port_status(struct libusb_device_handle *devh, struct hub_info *hub, int port, int on)
+static int set_port_status(hub_handle *devh, struct hub_info *hub, int port, int on)
 {
 #if defined(__linux__)
     if (!opt_nosysfs) {
@@ -797,24 +1007,25 @@ static int get_device_description(struct libusb_device * dev, struct descriptor_
                 rtrim(ds->serial);
             }
         }
-        if (desc.bDeviceClass == LIBUSB_CLASS_HUB) {
-            struct hub_info info;
-            memset(&info, 0, sizeof(info));
-            rc = get_hub_info(dev, &info);
-            if (rc == 0) {
-                const char * lpsm_type;
-                if (info.lpsm == HUB_CHAR_INDV_PORT_LPSM) {
-                    lpsm_type = "ppps";
-                } else if (info.lpsm == HUB_CHAR_COMMON_LPSM) {
-                    lpsm_type = "ganged";
-                } else {
-                    lpsm_type = "nops";
-                }
-                snprintf(hub_specific, sizeof(hub_specific), ", USB %x.%02x, %d ports, %s",
-                   info.bcd_usb >> 8, info.bcd_usb & 0xFF, info.nports, lpsm_type);
-            }
-        }
         libusb_close(devh);
+    }
+    /* get_hub_info() opens the hub itself (libusb cannot open hubs on Windows) */
+    if (desc.bDeviceClass == LIBUSB_CLASS_HUB) {
+        struct hub_info info;
+        memset(&info, 0, sizeof(info));
+        rc = get_hub_info(dev, &info);
+        if (rc == 0) {
+            const char * lpsm_type;
+            if (info.lpsm == HUB_CHAR_INDV_PORT_LPSM) {
+                lpsm_type = "ppps";
+            } else if (info.lpsm == HUB_CHAR_COMMON_LPSM) {
+                lpsm_type = "ganged";
+            } else {
+                lpsm_type = "nops";
+            }
+            snprintf(hub_specific, sizeof(hub_specific), ", USB %x.%02x, %d ports, %s",
+               info.bcd_usb >> 8, info.bcd_usb & 0xFF, info.nports, lpsm_type);
+        }
     }
     snprintf(ds->description, sizeof(ds->description),
         "%04x:%04x%s%s%s%s%s%s%s",
@@ -837,10 +1048,10 @@ static int get_device_description(struct libusb_device * dev, struct descriptor_
 static int print_port_status(struct hub_info * hub, int portmask)
 {
     int port_status;
-    struct libusb_device_handle * devh = NULL;
+    hub_handle * devh = NULL;
     int rc = 0;
     struct libusb_device *dev = hub->dev;
-    rc = libusb_open(dev, &devh);
+    rc = hub_open(dev, &devh);
     if (rc == 0) {
         int port;
         for (port = 1; port <= hub->nports; port++) {
@@ -923,7 +1134,7 @@ static int print_port_status(struct hub_info * hub, int portmask)
 
             printf("\n");
         }
-        libusb_close(devh);
+        hub_close(devh);
     }
     return 0;
 }
@@ -1265,6 +1476,13 @@ int main(int argc, char *argv[])
         exit(1);
     }
 
+#if defined(_WIN32)
+    if (opt_reset) {
+        fprintf(stderr, "Reset (-R) is not supported on Windows.\n");
+        exit(1);
+    }
+#endif
+
     rc = libusb_init(NULL);
     if (rc < 0) {
         fprintf(stderr,
@@ -1321,6 +1539,11 @@ int main(int argc, char *argv[])
             strlen(opt_location) ? " at location " : "",
             opt_location
         );
+#if defined(_WIN32)
+        fprintf(stderr,
+            "On Windows, uhubctl needs the VirtualHere USB hub filter driver, see README.\n"
+        );
+#endif
         rc = 1;
         goto cleanup;
     }
@@ -1354,8 +1577,8 @@ int main(int argc, char *argv[])
             if (opt_action == POWER_KEEP) { /* no action, show status */
                 continue;
             }
-            struct libusb_device_handle * devh = NULL;
-            rc = libusb_open(hubs[i].dev, &devh);
+            hub_handle * devh = NULL;
+            rc = hub_open(hubs[i].dev, &devh);
             if (rc == 0) {
                 /* will operate on these ports */
                 int ports = ((1 << hubs[i].nports) - 1) & opt_ports;
@@ -1390,6 +1613,7 @@ int main(int argc, char *argv[])
                 );
                 print_port_status(&hubs[i], opt_ports);
 
+#if !defined(_WIN32)
                 if (k == 1 && opt_reset == 1) {
                     printf("Resetting hub...\n");
                     rc = libusb_reset_device(devh);
@@ -1399,8 +1623,9 @@ int main(int argc, char *argv[])
                         printf("Reset successful!\n");
                     }
                 }
+#endif
             }
-            libusb_close(devh);
+            hub_close(devh);
         }
         if (k == 0 && (opt_action == POWER_CYCLE || opt_action == POWER_FLASH))
             sleep_ms((int)(opt_delay * 1000));
