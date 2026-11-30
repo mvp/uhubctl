@@ -189,10 +189,11 @@ This utility was tested to compile and work on Linux (Ubuntu/Debian/Raspbian,
 Redhat/EPEL/Fedora/CentOS, Arch Linux, Gentoo, openSUSE, Buildroot),
 FreeBSD, NetBSD, SunOS and MacOS.
 
-While `uhubctl` compiles on Windows, USB power switching does not work on Windows because `libusb`
-is using `winusb.sys` driver, which according to Microsoft does not support
+On Windows, `libusb` cannot send hub class requests itself: it uses `winusb.sys`, which according to
+Microsoft does not support
 [necessary USB control requests](https://web.archive.org/web/20210225235523/https://social.msdn.microsoft.com/Forums/sqlserver/en-US/f680b63f-ca4f-4e52-baa9-9e64f8eee101/how-to-send-an-quotusb-control-requestquot-to-an-usbhub?forum=wdk).
-This may be fixed if `libusb` starts supporting different driver on Windows.
+Instead, `uhubctl` sends hub requests on Windows through a third party hub filter driver,
+see [Windows](#windows) below.
 
 Note that it is highly recommended to have utility `pkgconf` (or `pkg-config`) installed
 (often it is installed by default).
@@ -206,7 +207,7 @@ First, you need to install library libusb-1.0 (version 1.0.13 or later is requir
 * MacOS: `brew install libusb pkgconf`, or `sudo port install libusb-devel pkgconf`
 * FreeBSD: `pkg install gmake pkgconf` (libusb is included by default)
 * NetBSD: `sudo pkgin install libusb1 gmake pkgconf`
-* Windows: TBD?
+* Windows (MSYS2 UCRT64 shell): `pacman -S make mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-libusb mingw-w64-ucrt-x86_64-pkgconf`
 
 To fetch uhubctl source and compile it:
 
@@ -250,6 +251,40 @@ are port numbers for all hubs in chain, starting from root hub for a given USB b
 This address is semi-stable - it will not change if you unplug/replug (or turn off/on)
 USB device into the same physical USB port (this method is also used in Linux kernel).
 
+
+Windows
+=======
+
+On Windows, `uhubctl` requires VirtualHere's free, signed USB hub filter driver (`vhfilter.sys`).
+`libusb` cannot send requests to hubs on Windows, so `uhubctl` sends the same hub requests
+(port status, `PORT_POWER` on/off) through the filter driver's control device `\\.\vhfilter`.
+`libusb` is still used to find hubs and devices. The driver is VirtualHere's, not part of uhubctl
+and not affiliated with it.
+
+One time setup, from an elevated (administrator) command prompt:
+
+1. Download [vhfilter.exe](https://www.virtualhere.com/sites/default/files/usbserver/vhfilterexe/vhfilter.exe),
+   VirtualHere's installer and command line tool for the driver.
+2. Install the filter driver: `vhfilter.exe --install-filter`
+3. Reboot. The filter is attached to a hub only when the hub's driver restarts; until then
+   `uhubctl` does not list that hub. Instead of rebooting you can restart a hub:
+   `pnputil /restart-device "<hub device instance path>"`
+   (paths are shown by `vhfilter.exe --list-hubs`).
+
+After that `uhubctl` works as on other systems and does not need administrator rights
+(the driver's control device is accessible to all users). `vhfilter.exe` is not needed at run time.
+
+Limitations on Windows:
+
+* `-R` (reset) is not supported.
+* The driver's request interface is not documented by VirtualHere; it was determined from
+  `vhfilter.sys` version 1.0.0.2 and may change in future versions.
+* A hub is matched to its Windows device by vid:pid and port chain. If two identical hubs sit on
+  the same port chain of two different host controllers, neither is listed.
+* If the hub does not respond (requests time out after 3 seconds), or power comes straight back on,
+  disable USB selective suspend in the power plan and untick
+  *Allow the computer to turn off this device to save power* on the hub (both USB2 and USB3 halves)
+  in Device Manager.
 
 Linux USB permissions
 =====================
