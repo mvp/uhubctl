@@ -221,6 +221,19 @@ You can install it in your system as `/usr/sbin/uhubctl` using:
 
 Note that on some OS (e.g. FreeBSD/NetBSD) you need to use `gmake` instead to build.
 
+Embedding in a C or C++ program
+-------------------------------
+
+Build the static library with `make libuhubctl.a`. Include `uhubctl.h` and link
+the archive and libusb with your program.
+
+    cc -I. example.c ./libuhubctl.a $(pkg-config --libs libusb-1.0) -o example
+
+Call `uhubctl_list_hubs()` to discover compatible hubs. Each callback receives
+the hub's location, description, and port count. Use the location and a
+1-based port number with the power functions. The same USB permissions as
+for the CLI apply.
+
 Usage
 =====
 
@@ -245,8 +258,10 @@ so be careful which ports you are turning off!
 If you have more than one smart USB hub connected, you should choose
 specific hub to control using `-l` (location) parameter.
 To find hub locations, simply run `uhubctl` without any parameters.
-Hub locations look like `b-x.y.z`, where `b` is USB bus number, and `x`, `y`, `z`...
-are port numbers for all hubs in chain, starting from root hub for a given USB bus.
+Hub locations look like `b-x.y.z`, where `b` is the USB bus number and
+`x`, `y`, `z` are successive port numbers starting at that bus's root hub.
+For example, `3` is the root hub of bus 3, `3-2` is a hub on its port 2,
+and `3-2.4` is a hub on port 4 of `3-2`.
 This address is semi-stable - it will not change if you unplug/replug (or turn off/on)
 USB device into the same physical USB port (this method is also used in Linux kernel).
 

@@ -1,8 +1,9 @@
 # Executables
-uhubctl
+/uhubctl
 
 # Object files
 *.o
+/libuhubctl.a
 
 # Mac symbols
 *.dSYM

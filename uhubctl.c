@@ -15,7 +15,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#ifndef UHUBCTL_LIBRARY
 #include <getopt.h>
+#endif
+#include <limits.h>
 #include <errno.h>
 #include <ctype.h>
 #include <fcntl.h>
@@ -31,6 +34,10 @@
 #endif
 
 #include <libusb.h>
+
+#ifdef UHUBCTL_LIBRARY
+#include "uhubctl.h"
+#endif
 
 /* LIBUSBX_API_VERSION was first defined in libusb 1.0.13
   and renamed to LIBUSB_API_VERSION since libusb 1.0.16 */
@@ -54,17 +61,21 @@
 
 /* cross-platform sleep function */
 
-void sleep_ms(int milliseconds)
+static void sleep_ms(int milliseconds)
 {
+    if (milliseconds <= 0)
+        return;
 #if defined(_WIN32)
     Sleep(milliseconds);
 #elif _POSIX_C_SOURCE >= 199309L
     struct timespec ts;
     ts.tv_sec = milliseconds / 1000;
     ts.tv_nsec = (milliseconds % 1000) * 1000000;
-    nanosleep(&ts, NULL);
+    while (nanosleep(&ts, &ts) < 0 && errno == EINTR) {
+    }
 #else
-    usleep(milliseconds * 1000);
+    sleep(milliseconds / 1000);
+    usleep((milliseconds % 1000) * 1000);
 #endif
 }
 
@@ -84,6 +95,7 @@ void sleep_ms(int milliseconds)
 #define POWER_FLASH              4
 
 #define MAX_HUB_CHAIN            8  /* Per USB 3.0 spec max hub chain is 7 */
+#define HUB_LOCATION_SIZE        (4 + 4 * MAX_HUB_CHAIN)
 
 /* Partially borrowed from linux/usb/ch11.h */
 
@@ -182,9 +194,6 @@ struct usb_port_status {
 #define HUB_CHAR_TTTT           0x0060 /* TT Think Time mask */
 #define HUB_CHAR_PORTIND        0x0080 /* per-port indicators (LEDs) */
 
-/* List of all USB devices enumerated by libusb */
-static struct libusb_device **usb_devs = NULL;
-
 struct descriptor_strings {
     char vendor[64];
     char product[64];
@@ -201,45 +210,41 @@ struct hub_info {
     int actionable; /* true if this hub is subject to action */
     char container_id[33]; /* container ID as hex string */
     char vendor[16];
-    char location[32];
+    char location[HUB_LOCATION_SIZE];
     uint8_t bus;
     uint8_t port_numbers[MAX_HUB_CHAIN];
     int pn_len; /* length of port numbers */
     struct descriptor_strings ds;
 };
 
-/* Array of all enumerated USB hubs */
 #define MAX_HUBS 128
-static struct hub_info hubs[MAX_HUBS];
-static int hub_count = 0;
-static int hub_phys_count = 0;
 
-/* default options */
-static char opt_vendor[16]   = "";
-static char opt_search[64]   = "";     /* Search by attached device description */
-static char opt_searchhub[64] = "";    /* Search by hub description */
-static char opt_location[32] = "";     /* Hub location a-b.c.d */
-static int opt_level = 0;              /* Hub location level (e.g., a-b is level 2, a-b.c is level 3)*/
-static int opt_ports  = ALL_HUB_PORTS; /* Bitmask of ports to operate on */
-static int opt_action = POWER_KEEP;
-static double opt_delay = 2;
-static int opt_repeat = 1;
-static int opt_wait   = 20; /* wait before repeating in ms */
-static int opt_exact  = 0;  /* exact location match - disable USB3 duality handling */
-static int opt_reset  = 0;  /* reset hub after operation(s) */
-static int opt_force  = 0;  /* force operation even on unsupported hubs */
-static int opt_nodesc = 0;  /* skip querying device description */
-#if defined(__linux__)
-static int opt_nosysfs = 0; /* don't use the Linux sysfs port disable interface, even if available */
-#if (LIBUSB_API_VERSION >= 0x01000107) /* 1.0.23 */
-static const char *opt_sysdev;
-#endif
-#endif
+struct scan_state {
+    libusb_context *usb;
+    libusb_device **usb_devs;
+    struct hub_info hubs[MAX_HUBS];
+    int hub_count;
+    int target_error;
+    int cli;
 
-/* For Raspberry Pi detection and workarounds: */
-static int is_rpi_4b = 0;
-static int is_rpi_5  = 0;
+    char opt_vendor[16];
+    char opt_search[64];
+    char opt_searchhub[64];
+    char opt_location[HUB_LOCATION_SIZE];
+    int opt_level;
+    int opt_ports;
+    int opt_repeat;
+    int opt_wait;
+    int opt_exact;
+    int opt_force;
+    int opt_nodesc;
+    int opt_nosysfs;
 
+    int is_rpi_4b;
+    int is_rpi_5;
+};
+
+#ifndef UHUBCTL_LIBRARY
 static const char short_options[] =
     "l:L:n:a:p:d:r:w:s:H:hvefRN"
 #if defined(__linux__)
@@ -277,7 +282,7 @@ static const struct option long_options[] = {
 };
 
 
-static int print_usage(void)
+static int print_usage(const struct scan_state *state, double opt_delay)
 {
     printf(
         "uhubctl: utility to control USB port power for smart hubs.\n"
@@ -310,15 +315,17 @@ static int print_usage(void)
         "\n"
         "Send bugs and requests to: https://github.com/mvp/uhubctl\n"
         "version: %s\n",
-        strlen(opt_vendor) ? opt_vendor : "any",
+        strlen(state->opt_vendor) ? state->opt_vendor : "any",
         opt_delay,
-        opt_repeat,
-        opt_wait,
+        state->opt_repeat,
+        state->opt_wait,
         PROGRAM_VERSION
     );
     return 0;
 }
 
+
+#endif
 
 /* trim trailing spaces from a string */
 
@@ -331,6 +338,7 @@ static char* rtrim(char* str)
     return str;
 }
 
+#ifndef UHUBCTL_LIBRARY
 /*
  * Convert port list into bitmap.
  * Following port list specifications are equivalent:
@@ -383,6 +391,8 @@ static int ports2bitmap(char* const portlist)
     }
     return ports;
 }
+
+#endif
 
 /*
  * Get model of the computer we are currently running on.
@@ -453,7 +463,7 @@ static int check_computer_model(const char *target)
  * Compatibility wrapper around libusb_get_port_numbers()
  */
 
-static int get_port_numbers(libusb_device *dev, uint8_t *buf, uint8_t bufsize)
+static int get_port_numbers(libusb_context *usb, libusb_device *dev, uint8_t *buf, uint8_t bufsize)
 {
     int pcount;
 #if (LIBUSB_API_VERSION >= 0x01000102)
@@ -461,11 +471,22 @@ static int get_port_numbers(libusb_device *dev, uint8_t *buf, uint8_t bufsize)
      * libusb_get_port_path is deprecated since libusb v1.0.16,
      * therefore use libusb_get_port_numbers when supported
      */
+    (void)usb;
     pcount = libusb_get_port_numbers(dev, buf, bufsize);
 #else
-    pcount = libusb_get_port_path(NULL, dev, buf, bufsize);
+    pcount = libusb_get_port_path(usb, dev, buf, bufsize);
 #endif
     return pcount;
+}
+
+static void format_hub_location(char location[HUB_LOCATION_SIZE], uint8_t bus,
+                                const uint8_t *ports, int port_count)
+{
+    size_t len = snprintf(location, HUB_LOCATION_SIZE, "%d", bus);
+    for (int i = 0; i < port_count; i++) {
+        len += snprintf(location + len, HUB_LOCATION_SIZE - len,
+                        "%c%d", i == 0 ? '-' : '.', ports[i]);
+    }
 }
 
 /*
@@ -474,7 +495,7 @@ static int get_port_numbers(libusb_device *dev, uint8_t *buf, uint8_t bufsize)
  * returns 0 for success and error code for failure.
  */
 
-static int get_hub_info(struct libusb_device *dev, struct hub_info *info)
+static int get_hub_info(const struct scan_state *state, libusb_device *dev, struct hub_info *info)
 {
     int rc = 0;
     int len = 0;
@@ -482,6 +503,14 @@ static int get_hub_info(struct libusb_device *dev, struct hub_info *info)
     unsigned char buf[LIBUSB_DT_HUB_NONVAR_SIZE + 2 + 3] = {0};
     struct usb_hub_descriptor *uhd = (struct usb_hub_descriptor *)buf;
     int minlen = LIBUSB_DT_HUB_NONVAR_SIZE + 2;
+
+    /* Find the location before opening the hub so access errors can be attributed to it. */
+    info->bus = libusb_get_bus_number(dev);
+    info->pn_len = get_port_numbers(state->usb, dev, info->port_numbers, sizeof(info->port_numbers));
+    if (info->pn_len < 0)
+        return info->pn_len;
+    format_hub_location(info->location, info->bus, info->port_numbers, info->pn_len);
+
     struct libusb_device_descriptor desc;
     rc = libusb_get_device_descriptor(dev, &desc);
     if (rc)
@@ -515,17 +544,6 @@ static int get_hub_info(struct libusb_device *dev, struct hub_info *info)
                 desc.idProduct
             );
 
-            /* Convert bus and ports array into USB location string */
-            info->bus = libusb_get_bus_number(dev);
-            snprintf(info->location, sizeof(info->location), "%d", info->bus);
-            info->pn_len = get_port_numbers(dev, info->port_numbers, sizeof(info->port_numbers));
-            int k;
-            for (k=0; k < info->pn_len; k++) {
-                char s[8];
-                snprintf(s, sizeof(s), "%s%d", k==0 ? "-" : ".", info->port_numbers[k]);
-                strcat(info->location, s);
-            }
-
             /* Get container_id: */
             memset(info->container_id, 0, sizeof(info->container_id));
             struct libusb_bos_descriptor *bos;
@@ -539,7 +557,7 @@ static int get_hub_info(struct libusb_device *dev, struct hub_info *info)
 #endif
                     if (bos->dev_capability[cap]->bDevCapabilityType == LIBUSB_BT_CONTAINER_ID) {
                         struct libusb_container_id_descriptor *container_id;
-                        rc = libusb_get_container_id_descriptor(NULL, bos->dev_capability[cap], &container_id);
+                        rc = libusb_get_container_id_descriptor(state->usb, bos->dev_capability[cap], &container_id);
                         if (rc == 0) {
                             int i;
                             for (i=0; i<16; i++) {
@@ -553,7 +571,7 @@ static int get_hub_info(struct libusb_device *dev, struct hub_info *info)
                 libusb_free_bos_descriptor(bos);
 
                 /* Raspberry Pi 4B hack for USB3 root hub: */
-                if (is_rpi_4b &&
+                if (state->is_rpi_4b &&
                     strlen(info->container_id)==0 &&
                     strcasecmp(info->vendor, "1d6b:0003")==0 &&
                     info->pn_len==0 &&
@@ -571,13 +589,13 @@ static int get_hub_info(struct libusb_device *dev, struct hub_info *info)
                 lpsm = HUB_CHAR_INDV_PORT_LPSM;
             }
             /* Raspberry Pi 4B reports inconsistent descriptors, override: */
-            if (is_rpi_4b && lpsm == HUB_CHAR_COMMON_LPSM && strcasecmp(info->vendor, "2109:3431")==0) {
+            if (state->is_rpi_4b && lpsm == HUB_CHAR_COMMON_LPSM && strcasecmp(info->vendor, "2109:3431")==0) {
                 lpsm = HUB_CHAR_INDV_PORT_LPSM;
             }
             info->lpsm = lpsm;
 
             /* Raspberry Pi 5 hack */
-            if (is_rpi_5 &&
+            if (state->is_rpi_5 &&
                 strlen(info->container_id)==0 &&
                 info->lpsm==HUB_CHAR_INDV_PORT_LPSM &&
                 info->pn_len==0)
@@ -599,7 +617,7 @@ static int get_hub_info(struct libusb_device *dev, struct hub_info *info)
             }
             rc = 0;
         } else {
-            rc = len;
+            rc = len < 0 ? len : LIBUSB_ERROR_IO;
         }
         libusb_close(devh);
     }
@@ -610,7 +628,7 @@ static int get_hub_info(struct libusb_device *dev, struct hub_info *info)
 /*
  * Assuming that devh is opened device handle for USB hub,
  * return state for given hub port.
- * In case of error, returns -1 (inspect errno for more information).
+ * In case of error, returns a negative libusb error code.
  */
 
 static int get_port_status(struct libusb_device_handle *devh, int port)
@@ -618,7 +636,7 @@ static int get_port_status(struct libusb_device_handle *devh, int port)
     int rc;
     struct usb_port_status ust;
     if (devh == NULL)
-        return -1;
+        return LIBUSB_ERROR_INVALID_PARAM;
 
     rc = libusb_control_transfer(devh,
         LIBUSB_ENDPOINT_IN | LIBUSB_REQUEST_TYPE_CLASS
@@ -631,7 +649,15 @@ static int get_port_status(struct libusb_device_handle *devh, int port)
     if (rc < 0) {
         return rc;
     }
+    if (rc != sizeof(ust))
+        return LIBUSB_ERROR_IO;
     return libusb_le16_to_cpu(ust.wPortStatus);
+}
+
+static int port_is_powered(const struct hub_info *hub, int status)
+{
+    int mask = hub->super_speed ? USB_SS_PORT_STAT_POWER : USB_PORT_STAT_POWER;
+    return (status & mask) != 0;
 }
 
 
@@ -641,7 +667,8 @@ static int get_port_status(struct libusb_device_handle *devh, int port)
  * Returns 0 on success.
  */
 
-static int set_port_status_linux(struct libusb_device_handle *devh, struct hub_info *hub, int port, int on)
+static int set_port_status_linux(const struct scan_state *state, libusb_device_handle *devh,
+                                 const struct hub_info *hub, int port, int on)
 {
     int configuration = 0;
     char disable_path[PATH_MAX];
@@ -668,32 +695,27 @@ static int set_port_status_linux(struct libusb_device_handle *devh, struct hub_i
     }
 
     int disable_fd = open(disable_path, O_WRONLY);
+    int error = errno;
     if (disable_fd >= 0) {
         rc = write(disable_fd, on ? "0" : "1", 1);
+        error = rc < 0 ? errno : EIO;
         close(disable_fd);
+        if (rc == 1)
+            return 0;
     }
 
-    if (disable_fd < 0 || rc < 0) {
-        /*
-         * ENOENT is the expected error when running on Linux kernel < 6.0 where
-         * sysfs disable interface does not exist yet - no need to report anything in this case.
-         * If the file exists but another error occurs it is most likely a permission issue.
-         * Print an error message mostly geared towards setting up udev.
-         */
-        if (errno != ENOENT) {
-            fprintf(stderr,
-                "Failed to set port status by writing to %s (%s).\n"
-                "Follow https://git.io/JIB2Z to make sure that udev is set up correctly.\n"
-                "Falling back to libusb based port control.\n"
-                "Use -S to skip trying the sysfs interface and printing this message.\n",
-                disable_path, strerror(errno)
-            );
-        }
-
-        return -1;
+    /* ENOENT is expected on kernels without the sysfs disable interface. */
+    if (state->cli && error != ENOENT) {
+        fprintf(stderr,
+            "Failed to set port status by writing to %s (%s).\n"
+            "Follow https://git.io/JIB2Z to make sure that udev is set up correctly.\n"
+            "Falling back to libusb based port control.\n"
+            "Use -S to skip trying the sysfs interface and printing this message.\n",
+            disable_path, strerror(error)
+        );
     }
 
-    return 0;
+    return -1;
 }
 #endif
 
@@ -703,12 +725,13 @@ static int set_port_status_linux(struct libusb_device_handle *devh, struct hub_i
  * Returns >= 0 on success.
  */
 
-static int set_port_status_libusb(struct libusb_device_handle *devh, int port, int on)
+static int set_port_status_libusb(const struct scan_state *state,
+                                 libusb_device_handle *devh, int port, int on)
 {
     int rc = 0;
     int request = on ? LIBUSB_REQUEST_SET_FEATURE
                      : LIBUSB_REQUEST_CLEAR_FEATURE;
-    int repeat = on ? 1 : opt_repeat;
+    int repeat = on ? 1 : state->opt_repeat;
 
     while (repeat-- > 0) {
         rc = libusb_control_transfer(devh,
@@ -716,11 +739,11 @@ static int set_port_status_libusb(struct libusb_device_handle *devh, int port, i
             request, USB_PORT_FEAT_POWER,
             port, NULL, 0, USB_CTRL_GET_TIMEOUT
         );
-        if (rc < 0) {
+        if (state->cli && rc < 0) {
             perror("Failed to control port power!\n");
         }
         if (repeat > 0) {
-            sleep_ms(opt_wait);
+            sleep_ms(state->opt_wait);
         }
     }
 
@@ -733,11 +756,12 @@ static int set_port_status_libusb(struct libusb_device_handle *devh, int port, i
  * Return >= 0 on success.
  */
 
-static int set_port_status(struct libusb_device_handle *devh, struct hub_info *hub, int port, int on)
+static int set_port_status(const struct scan_state *state, libusb_device_handle *devh,
+                           const struct hub_info *hub, int port, int on)
 {
 #if defined(__linux__)
-    if (!opt_nosysfs) {
-        if (set_port_status_linux(devh, hub, port, on) == 0) {
+    if (!state->opt_nosysfs) {
+        if (set_port_status_linux(state, devh, hub, port, on) == 0) {
             return 0;
         }
     }
@@ -745,7 +769,7 @@ static int set_port_status(struct libusb_device_handle *devh, struct hub_info *h
     (void)hub;
 #endif
 
-    return set_port_status_libusb(devh, port, on);
+    return set_port_status_libusb(state, devh, port, on);
 }
 
 
@@ -764,7 +788,8 @@ static int set_port_status(struct libusb_device_handle *devh, struct hub_info *h
  * In case of failure return buffer is not altered.
  */
 
-static int get_device_description(struct libusb_device * dev, struct descriptor_strings * ds)
+static int get_device_description(const struct scan_state *state, libusb_device *dev,
+                                  struct descriptor_strings *ds)
 {
     int rc;
     int id_vendor  = 0;
@@ -780,7 +805,7 @@ static int get_device_description(struct libusb_device * dev, struct descriptor_
     id_product = desc.idProduct;
     rc = libusb_open(dev, &devh);
     if (rc == 0) {
-        if (!opt_nodesc) {
+        if (!state->opt_nodesc) {
             if (desc.iManufacturer) {
                 rc = libusb_get_string_descriptor_ascii(devh,
                     desc.iManufacturer, (unsigned char*)ds->vendor, sizeof(ds->vendor));
@@ -800,7 +825,7 @@ static int get_device_description(struct libusb_device * dev, struct descriptor_
         if (desc.bDeviceClass == LIBUSB_CLASS_HUB) {
             struct hub_info info;
             memset(&info, 0, sizeof(info));
-            rc = get_hub_info(dev, &info);
+            rc = get_hub_info(state, dev, &info);
             if (rc == 0) {
                 const char * lpsm_type;
                 if (info.lpsm == HUB_CHAR_INDV_PORT_LPSM) {
@@ -827,14 +852,32 @@ static int get_device_description(struct libusb_device * dev, struct descriptor_
     return 0;
 }
 
+static void get_port_device_description(const struct scan_state *state, const struct hub_info *hub,
+                                        int port, struct descriptor_strings *ds)
+{
+    for (int i = 0; state->usb_devs[i]; i++) {
+        libusb_device *dev = state->usb_devs[i];
+        if (libusb_get_bus_number(dev) != hub->bus)
+            continue;
 
+        uint8_t path[MAX_HUB_CHAIN];
+        int depth = get_port_numbers(state->usb, dev, path, sizeof(path));
+        if (depth == hub->pn_len + 1 && path[depth - 1] == port &&
+            memcmp(hub->port_numbers, path, hub->pn_len) == 0 &&
+            get_device_description(state, dev, ds) == 0)
+            return;
+    }
+}
+
+
+#ifndef UHUBCTL_LIBRARY
 /*
  * show status for hub ports
  * portmask is bitmap of ports to display
  * if portmask is 0, show all ports
  */
 
-static int print_port_status(struct hub_info * hub, int portmask)
+static int print_port_status(const struct scan_state *state, struct hub_info *hub, int portmask)
 {
     int port_status;
     struct libusb_device_handle * devh = NULL;
@@ -847,36 +890,13 @@ static int print_port_status(struct hub_info * hub, int portmask)
             if (portmask > 0 && (portmask & (1 << (port-1))) == 0) continue;
 
             port_status = get_port_status(devh, port);
-            if (port_status == -1) {
+            if (port_status < 0) {
                 fprintf(stderr,
-                    "cannot read port %d status, %s (%d)\n",
-                    port, strerror(errno), errno);
+                    "cannot read port %d status (%d)\n", port, port_status);
                 break;
             }
 
             printf("  Port %d: %04x", port, port_status);
-
-            struct descriptor_strings ds;
-            memset(&ds, 0, sizeof(ds));
-            struct libusb_device * udev;
-            int i = 0;
-            while ((udev = usb_devs[i++]) != NULL) {
-                uint8_t dev_bus;
-                uint8_t dev_pn[MAX_HUB_CHAIN];
-                int dev_plen;
-                dev_bus = libusb_get_bus_number(udev);
-                /* only match devices on the same bus: */
-                if (dev_bus != hub->bus) continue;
-                dev_plen = get_port_numbers(udev, dev_pn, sizeof(dev_pn));
-                if ((dev_plen == hub->pn_len + 1) &&
-                    (memcmp(hub->port_numbers, dev_pn, hub->pn_len) == 0) &&
-                    libusb_get_port_number(udev) == port)
-                {
-                    rc = get_device_description(udev, &ds);
-                    if (rc == 0)
-                        break;
-                }
-            }
 
             if (!hub->super_speed) {
                 if (port_status == 0) {
@@ -919,7 +939,11 @@ static int print_port_status(struct hub_info * hub, int portmask)
             if (port_status & USB_PORT_STAT_ENABLE)      printf(" enable");
             if (port_status & USB_PORT_STAT_CONNECTION)  printf(" connect");
 
-            if (port_status & USB_PORT_STAT_CONNECTION)  printf(" [%s]", ds.description);
+            if (port_status & USB_PORT_STAT_CONNECTION) {
+                struct descriptor_strings ds = {0};
+                get_port_device_description(state, hub, port, &ds);
+                printf(" [%s]", ds.description);
+            }
 
             printf("\n");
         }
@@ -928,6 +952,8 @@ static int print_port_status(struct hub_info * hub, int portmask)
     return 0;
 }
 
+
+#endif
 
 /*
  *  Find all USB hubs and fill hubs[] array.
@@ -938,14 +964,18 @@ static int print_port_status(struct hub_info * hub, int portmask)
  *  In case of error returns negative error code.
  */
 
-static int usb_find_hubs(void)
+static int usb_find_hubs(struct scan_state *state)
 {
     struct libusb_device *dev;
-    int perm_ok = 1;
+    struct hub_info *hubs = state->hubs;
+    int scan_error = 0;
     int rc = 0;
     int i = 0;
     int j = 0;
-    while ((dev = usb_devs[i++]) != NULL) {
+    state->is_rpi_4b = check_computer_model("Raspberry Pi 4 Model B");
+    state->is_rpi_5  = check_computer_model("Raspberry Pi 5");
+
+    while ((dev = state->usb_devs[i++]) != NULL) {
         struct libusb_device_descriptor desc;
         rc = libusb_get_device_descriptor(dev, &desc);
         /* only scan for hubs: */
@@ -953,76 +983,81 @@ static int usb_find_hubs(void)
             continue;
         struct hub_info info;
         memset(&info, 0, sizeof(info));
-        rc = get_hub_info(dev, &info);
+        rc = get_hub_info(state, dev, &info);
+        int target = !state->cli && strcmp(state->opt_location, info.location) == 0;
         if (rc) {
-            perm_ok = 0; /* USB permission issue? */
+            if (target)
+                state->target_error = rc;
+            if (scan_error == 0)
+                scan_error = rc;
             continue;
         }
-        get_device_description(dev, &info.ds);
-        if (info.lpsm != HUB_CHAR_INDV_PORT_LPSM && !opt_force) {
+        if (info.lpsm != HUB_CHAR_INDV_PORT_LPSM && !state->opt_force) {
+            if (target)
+                state->target_error = LIBUSB_ERROR_NOT_SUPPORTED;
             continue;
         }
+        get_device_description(state, dev, &info.ds);
         info.actionable = 1;
-        if (strlen(opt_search) > 0) {
+        if (strlen(state->opt_search) > 0) {
             /* Search by attached device description */
             info.actionable = 0;
             struct libusb_device * udev;
             int k = 0;
-            while ((udev = usb_devs[k++]) != NULL) {
+            while ((udev = state->usb_devs[k++]) != NULL) {
                 uint8_t dev_pn[MAX_HUB_CHAIN];
                 uint8_t dev_bus = libusb_get_bus_number(udev);
                 /* only match devices on the same bus: */
                 if (dev_bus != info.bus) continue;
-                int dev_plen = get_port_numbers(udev, dev_pn, sizeof(dev_pn));
+                int dev_plen = get_port_numbers(state->usb, udev, dev_pn, sizeof(dev_pn));
                 if ((dev_plen == info.pn_len + 1) &&
                     (memcmp(info.port_numbers, dev_pn, info.pn_len) == 0))
                 {
                     struct descriptor_strings ds;
                     memset(&ds, 0, sizeof(ds));
-                    rc = get_device_description(udev, &ds);
+                    rc = get_device_description(state, udev, &ds);
                     if (rc != 0)
                         break;
-                    if (strstr(ds.description, opt_search)) {
+                    if (strstr(ds.description, state->opt_search)) {
                         info.actionable = 1;
-                        opt_ports &= 1 << (dev_pn[dev_plen-1] - 1);
+                        state->opt_ports &= 1 << (dev_pn[dev_plen-1] - 1);
                         break;
                     }
                 }
             }
         }
-        if (strlen(opt_searchhub) > 0) {
+        if (strlen(state->opt_searchhub) > 0) {
             /* Search by hub description */
-            if (strstr(info.ds.description, opt_searchhub) == NULL) {
+            if (strstr(info.ds.description, state->opt_searchhub) == NULL) {
                 info.actionable = 0;
             }
         }
-        if (strlen(opt_location) > 0) {
-            if (strcasecmp(opt_location, info.location)) {
+        if (strlen(state->opt_location) > 0) {
+            if (strcasecmp(state->opt_location, info.location)) {
                 info.actionable = 0;
             }
         }
-        if (opt_level > 0) {
-            if (opt_level != info.pn_len + 1) {
+        if (state->opt_level > 0) {
+            if (state->opt_level != info.pn_len + 1) {
                 info.actionable = 0;
             }
         }
-        if (strlen(opt_vendor) > 0) {
-            if (strncasecmp(opt_vendor, info.vendor, strlen(opt_vendor))) {
+        if (strlen(state->opt_vendor) > 0) {
+            if (strncasecmp(state->opt_vendor, info.vendor, strlen(state->opt_vendor))) {
                 info.actionable = 0;
             }
         }
-        memcpy(&hubs[hub_count], &info, sizeof(info));
-        if (hub_count < MAX_HUBS) {
-            hub_count++;
-        } else {
-            /* That should be impossible - but we don't want to crash! */
+        if (state->hub_count == MAX_HUBS) {
+            if (!state->cli)
+                return LIBUSB_ERROR_OVERFLOW;
             fprintf(stderr, "Too many hubs!");
             break;
         }
+        hubs[state->hub_count++] = info;
     }
-    if (!opt_exact) {
+    if (!state->opt_exact) {
         /* Handle USB2/3 duality: */
-        for (i=0; i<hub_count; i++) {
+        for (i=0; i<state->hub_count; i++) {
             /* Check only actionable hubs: */
             if (hubs[i].actionable != 1)
                 continue;
@@ -1031,7 +1066,7 @@ static int usb_find_hubs(void)
                 continue;
             int best_match = -1;
             int best_score = -1;
-            for (j=0; j<hub_count; j++) {
+            for (j=0; j<state->hub_count; j++) {
                 if (i==j)
                     continue;
 
@@ -1094,7 +1129,7 @@ static int usb_find_hubs(void)
                 }
 
                 /* Raspberry Pi 4B hack (USB2 hub is one level deeper than USB3): */
-                if (is_rpi_4b && l1 + s1 == l2 + s2 && l1 >= s2 && memcmp(p1 + s2, p2 + s1, l1 - s2)==0) {
+                if (state->is_rpi_4b && l1 + s1 == l2 + s2 && l1 >= s2 && memcmp(p1 + s2, p2 + s1, l1 - s2)==0) {
                     if (best_score < 3) {
                         best_score = 3;
                         best_match = j;
@@ -1123,15 +1158,17 @@ static int usb_find_hubs(void)
             }
         }
     }
-    hub_phys_count = 0;
-    for (i=0; i<hub_count; i++) {
+    int hub_phys_count = 0;
+    for (i=0; i<state->hub_count; i++) {
         if (!hubs[i].actionable)
             continue;
-        if (!hubs[i].super_speed || opt_exact) {
+        if (!hubs[i].super_speed || state->opt_exact) {
             hub_phys_count++;
         }
     }
-    if (perm_ok == 0 && hub_phys_count == 0) {
+    if (scan_error && hub_phys_count == 0) {
+        if (!state->cli)
+            return state->opt_location[0] ? 0 : scan_error;
 #if defined(__linux__)
         if (geteuid() != 0) {
             fprintf(stderr,
@@ -1146,13 +1183,25 @@ static int usb_find_hubs(void)
 }
 
 
+#ifndef UHUBCTL_LIBRARY
 int main(int argc, char *argv[])
 {
+    struct scan_state scan = {
+        .cli = 1,
+        .opt_ports = ALL_HUB_PORTS,
+        .opt_repeat = 1,
+        .opt_wait = 20,
+    };
+    struct scan_state *state = &scan;
+    int opt_action = POWER_KEEP;
+    double opt_delay = 2;
+    int opt_reset = 0;
     int rc;
     int c = 0;
     int option_index = 0;
 #if defined(__linux__) && (LIBUSB_API_VERSION >= 0x01000107)
-    int sys_fd;
+    const char *opt_sysdev = NULL;
+    int sys_fd = -1;
     libusb_device_handle *sys_devh = NULL;
 #endif
 
@@ -1171,26 +1220,26 @@ int main(int argc, char *argv[])
             printf("\n");
             break;
         case 'l':
-            snprintf(opt_location, sizeof(opt_location), "%s", optarg);
+            snprintf(state->opt_location, sizeof(state->opt_location), "%s", optarg);
             break;
         case 'L':
-            opt_level = atoi(optarg);
+            state->opt_level = atoi(optarg);
             break;
         case 'n':
-            snprintf(opt_vendor, sizeof(opt_vendor), "%s", optarg);
+            snprintf(state->opt_vendor, sizeof(state->opt_vendor), "%s", optarg);
             break;
         case 's':
-            snprintf(opt_search, sizeof(opt_search), "%s", optarg);
+            snprintf(state->opt_search, sizeof(state->opt_search), "%s", optarg);
             break;
         case 'H':
-            snprintf(opt_searchhub, sizeof(opt_searchhub), "%s", optarg);
+            snprintf(state->opt_searchhub, sizeof(state->opt_searchhub), "%s", optarg);
             break;
         case 'p':
             if (!strcasecmp(optarg, "all")) { /* all ports is the default */
                 break;
             }
             if (strlen(optarg)) {
-                opt_ports = ports2bitmap(optarg);
+                state->opt_ports = ports2bitmap(optarg);
             }
             break;
         case 'a':
@@ -1214,17 +1263,17 @@ int main(int argc, char *argv[])
             opt_delay = atof(optarg);
             break;
         case 'r':
-            opt_repeat = atoi(optarg);
+            state->opt_repeat = atoi(optarg);
             break;
         case 'f':
-            opt_force = 1;
+            state->opt_force = 1;
             break;
         case 'N':
-            opt_nodesc = 1;
+            state->opt_nodesc = 1;
             break;
 #if defined(__linux__)
         case 'S':
-            opt_nosysfs = 1;
+            state->opt_nosysfs = 1;
             break;
 #if (LIBUSB_API_VERSION >= 0x01000107)
         case 'y':
@@ -1233,20 +1282,20 @@ int main(int argc, char *argv[])
 #endif
 #endif
         case 'e':
-            opt_exact = 1;
+            state->opt_exact = 1;
             break;
         case 'R':
             opt_reset = 1;
             break;
         case 'w':
-            opt_wait = atoi(optarg);
+            state->opt_wait = atoi(optarg);
             break;
         case 'v':
             printf("%s\n", PROGRAM_VERSION);
             exit(0);
             break;
         case 'h':
-            print_usage();
+            print_usage(state, opt_delay);
             exit(1);
             break;
         case '?':
@@ -1265,7 +1314,7 @@ int main(int argc, char *argv[])
         exit(1);
     }
 
-    rc = libusb_init(NULL);
+    rc = libusb_init(&state->usb);
     if (rc < 0) {
         fprintf(stderr,
             "Error initializing USB!\n"
@@ -1281,7 +1330,7 @@ int main(int argc, char *argv[])
             rc = 1;
             goto cleanup;
         }
-        rc = libusb_wrap_sys_device(NULL, sys_fd, &sys_devh);
+        rc = libusb_wrap_sys_device(state->usb, sys_fd, &sys_devh);
         if (rc != 0) {
             fprintf(stderr,
                     "Cannot use %s as USB hub device, failed to wrap system node!\n",
@@ -1289,18 +1338,18 @@ int main(int argc, char *argv[])
             rc = 1;
             goto cleanup;
         }
-        usb_devs = calloc(2, sizeof *usb_devs);
-        if (!usb_devs) {
+        state->usb_devs = calloc(2, sizeof *state->usb_devs);
+        if (!state->usb_devs) {
             fprintf(stderr, "Out of memory\n");
             rc = 1;
             goto cleanup;
         }
-        usb_devs[0] = libusb_get_device(sys_devh);
+        state->usb_devs[0] = libusb_get_device(sys_devh);
     } else {
-        rc = libusb_get_device_list(NULL, &usb_devs);
+        rc = libusb_get_device_list(state->usb, &state->usb_devs);
     }
 #else
-    rc = libusb_get_device_list(NULL, &usb_devs);
+    rc = libusb_get_device_list(state->usb, &state->usb_devs);
 #endif
     if (rc < 0) {
         fprintf(stderr,
@@ -1310,27 +1359,25 @@ int main(int argc, char *argv[])
         goto cleanup;
     }
 
-    is_rpi_4b = check_computer_model("Raspberry Pi 4 Model B");
-    is_rpi_5  = check_computer_model("Raspberry Pi 5");
-
-    rc = usb_find_hubs();
+    rc = usb_find_hubs(state);
     if (rc <= 0) {
         fprintf(stderr,
             "No compatible devices detected%s%s!\n"
             "Run with -h to get usage info.\n",
-            strlen(opt_location) ? " at location " : "",
-            opt_location
+            strlen(state->opt_location) ? " at location " : "",
+            state->opt_location
         );
         rc = 1;
         goto cleanup;
     }
 
-    if (hub_phys_count > 1 && opt_action >= 0) {
+    if (rc > 1 && opt_action >= 0) {
         fprintf(stderr,
             "Error: changing port state for multiple hubs at once is not supported.\n"
             "Use -l to limit operation to one hub!\n"
         );
-        exit(1);
+        rc = 1;
+        goto cleanup;
     }
     int k; /* k=0 for power OFF, k=1 for power ON */
     for (k=0; k<2; k++) { /* up to 2 power actions - off/on */
@@ -1344,51 +1391,54 @@ int main(int argc, char *argv[])
         if (k == 1 && opt_action == POWER_TOGGLE)
             continue;
         int i;
-        for (i=0; i<hub_count; i++) {
-            if (hubs[i].actionable == 0)
+        for (i=0; i<state->hub_count; i++) {
+            struct hub_info *hub = &state->hubs[i];
+            if (hub->actionable == 0)
                 continue;
             printf("Current status for hub %s [%s]\n",
-                hubs[i].location, hubs[i].ds.description
+                hub->location, hub->ds.description
             );
-            print_port_status(&hubs[i], opt_ports);
+            print_port_status(state, hub, state->opt_ports);
             if (opt_action == POWER_KEEP) { /* no action, show status */
                 continue;
             }
             struct libusb_device_handle * devh = NULL;
-            rc = libusb_open(hubs[i].dev, &devh);
+            rc = libusb_open(hub->dev, &devh);
             if (rc == 0) {
                 /* will operate on these ports */
-                int ports = ((1 << hubs[i].nports) - 1) & opt_ports;
+                int ports = ((1 << hub->nports) - 1) & state->opt_ports;
                 int should_be_on = k;
                 if (opt_action == POWER_FLASH) {
                     should_be_on = !should_be_on;
                 }
 
                 int port;
-                for (port=1; port <= hubs[i].nports; port++) {
+                for (port=1; port <= hub->nports; port++) {
                     if ((1 << (port-1)) & ports) {
-                        int port_status = get_port_status(devh, port);
-                        int power_mask = hubs[i].super_speed ? USB_SS_PORT_STAT_POWER
-                                                             : USB_PORT_STAT_POWER;
-                        int is_on = (port_status & power_mask) != 0;
+                        int status = get_port_status(devh, port);
+                        if (status < 0) {
+                            fprintf(stderr, "cannot read port %d status (%d)\n", port, status);
+                            continue;
+                        }
+                        int is_on = port_is_powered(hub, status);
 
                         if (opt_action == POWER_TOGGLE) {
                             should_be_on = !is_on;
                         }
 
                         if (is_on != should_be_on) {
-                            rc = set_port_status(devh, &hubs[i], port, should_be_on);
+                            rc = set_port_status(state, devh, hub, port, should_be_on);
                         }
                     }
                 }
                 /* USB3 hubs need extra delay to actually turn off: */
-                if (k==0 && hubs[i].super_speed)
+                if (k==0 && hub->super_speed)
                     sleep_ms(150);
                 printf("Sent power %s request\n", should_be_on ? "on" : "off");
                 printf("New status for hub %s [%s]\n",
-                    hubs[i].location, hubs[i].ds.description
+                    hub->location, hub->ds.description
                 );
-                print_port_status(&hubs[i], opt_ports);
+                print_port_status(state, hub, state->opt_ports);
 
                 if (k == 1 && opt_reset == 1) {
                     printf("Resetting hub...\n");
@@ -1412,14 +1462,265 @@ cleanup:
         if (sys_devh)
             libusb_close(sys_devh);
         close(sys_fd);
-        free(usb_devs);
-    } else if (usb_devs)
-        libusb_free_device_list(usb_devs, 1);
+        free(state->usb_devs);
+    } else if (state->usb_devs)
+        libusb_free_device_list(state->usb_devs, 1);
 #else
-    if (usb_devs)
-        libusb_free_device_list(usb_devs, 1);
+    if (state->usb_devs)
+        libusb_free_device_list(state->usb_devs, 1);
 #endif
-    usb_devs = NULL;
-    libusb_exit(NULL);
+    libusb_exit(state->usb);
     return rc;
 }
+#else
+
+static int scan_usb(struct scan_state *state)
+{
+    int rc = libusb_init(&state->usb);
+    if (rc < 0)
+        return rc;
+    rc = libusb_get_device_list(state->usb, &state->usb_devs);
+    if (rc < 0)
+        return rc;
+    return usb_find_hubs(state);
+}
+
+static void free_scan(struct scan_state *state)
+{
+    if (state->usb_devs)
+        libusb_free_device_list(state->usb_devs, 1);
+    if (state->usb)
+        libusb_exit(state->usb);
+    free(state);
+}
+
+static int read_port_info(const struct scan_state *state, const struct hub_info *hub,
+                          libusb_device_handle *handle, int port, uhubctl_port_info *info,
+                          int describe_device)
+{
+    int status = get_port_status(handle, port);
+    if (status < 0)
+        return status;
+
+    info->status.power = port_is_powered(hub, status) ? UHUBCTL_PORT_POWER_ON : UHUBCTL_PORT_POWER_OFF;
+    info->status.connected = (status & USB_PORT_STAT_CONNECTION) != 0;
+    info->device_description[0] = '\0';
+    if (describe_device && info->status.connected) {
+        struct descriptor_strings ds = {0};
+        get_port_device_description(state, hub, port, &ds);
+        snprintf(info->device_description, sizeof(info->device_description), "%s", ds.description);
+    }
+    return 0;
+}
+
+static int visit_hub_ports(const struct scan_state *state, const struct hub_info *hub,
+                           const uhubctl_hub_info *info, void *userdata,
+                           uhubctl_hub_ports_callback callback)
+{
+    if (hub->nports == 0) {
+        callback(userdata, info, NULL);
+        return 0;
+    }
+
+    uhubctl_port_result *ports = calloc(hub->nports, sizeof(*ports));
+    if (!ports)
+        return LIBUSB_ERROR_NO_MEM;
+
+    libusb_device_handle *handle = NULL;
+    int rc = libusb_open(hub->dev, &handle);
+    for (int i = 0; i < hub->nports; i++) {
+        ports[i].result = rc < 0 ? rc : read_port_info(state, hub, handle, i + 1, &ports[i].info, 1);
+    }
+    if (handle)
+        libusb_close(handle);
+    callback(userdata, info, ports);
+    free(ports);
+    return 0;
+}
+
+static int list_hubs(void *userdata, uhubctl_hub_callback callback,
+                     uhubctl_hub_ports_callback ports_callback)
+{
+    struct scan_state *state = calloc(1, sizeof(*state));
+    if (!state)
+        return LIBUSB_ERROR_NO_MEM;
+    state->opt_exact = 1;
+
+    int rc = scan_usb(state);
+    if (rc >= 0) {
+        for (int i = 0; i < state->hub_count; i++) {
+            const struct hub_info *hub = &state->hubs[i];
+            char parent_location[HUB_LOCATION_SIZE];
+            uhubctl_hub_info info = {
+                .location = hub->location,
+                .description = hub->ds.description,
+                .port_count = hub->nports,
+            };
+            if (hub->pn_len > 0) {
+                int parent_depth = hub->pn_len - 1;
+                format_hub_location(parent_location, hub->bus, hub->port_numbers, parent_depth);
+                info.parent_location = parent_location;
+                info.parent_port = hub->port_numbers[parent_depth];
+            }
+            if (ports_callback) {
+                rc = visit_hub_ports(state, hub, &info, userdata, ports_callback);
+                if (rc < 0)
+                    break;
+            } else {
+                callback(userdata, &info);
+            }
+        }
+    }
+    free_scan(state);
+    return rc < 0 ? rc : 0;
+}
+
+int uhubctl_list_hubs(void *userdata, uhubctl_hub_callback callback)
+{
+    if (!callback)
+        return LIBUSB_ERROR_INVALID_PARAM;
+    return list_hubs(userdata, callback, NULL);
+}
+
+int uhubctl_list_hubs_with_ports(void *userdata, uhubctl_hub_ports_callback callback)
+{
+    if (!callback)
+        return LIBUSB_ERROR_INVALID_PARAM;
+    return list_hubs(userdata, NULL, callback);
+}
+
+struct port_target {
+    const struct hub_info *hub;
+    libusb_device_handle *handle;
+};
+
+static int set_target_power(const struct scan_state *state, const struct port_target *targets,
+                            int count, int port, int on)
+{
+    int result = 0;
+    int superspeed = 0;
+    for (int i = 0; i < count; i++) {
+        int rc = set_port_status(state, targets[i].handle, targets[i].hub, port, on);
+        if (rc < 0 && result == 0)
+            result = rc;
+        superspeed |= targets[i].hub->super_speed;
+    }
+    if (!on && superspeed)
+        sleep_ms(150);
+    return result;
+}
+
+static int operate_on_port(const char *location, int port, int action, int delay_ms,
+                           uhubctl_port_info *info, int describe_device)
+{
+    if (!location || !*location || strlen(location) >= HUB_LOCATION_SIZE ||
+        port < 1 || port > MAX_HUB_PORTS)
+        return LIBUSB_ERROR_INVALID_PARAM;
+
+    struct scan_state *state = calloc(1, sizeof(*state));
+    if (!state)
+        return LIBUSB_ERROR_NO_MEM;
+    strcpy(state->opt_location, location);
+    state->opt_exact = action == POWER_KEEP;
+    state->opt_repeat = 1;
+    state->target_error = LIBUSB_ERROR_NOT_FOUND;
+
+    struct port_target targets[2] = {0};
+    int count = 0;
+    int rc = scan_usb(state);
+    if (rc < 0)
+        goto cleanup;
+
+    const struct hub_info *hub = NULL;
+    const struct hub_info *companion = NULL;
+    for (int i = 0; i < state->hub_count; i++) {
+        if (state->hubs[i].actionable == 1)
+            hub = &state->hubs[i];
+        if (state->hubs[i].actionable == 2)
+            companion = &state->hubs[i];
+    }
+    if (!hub) {
+        rc = state->target_error;
+        goto cleanup;
+    }
+    if (port > hub->nports) {
+        rc = LIBUSB_ERROR_INVALID_PARAM;
+        goto cleanup;
+    }
+
+    targets[count++].hub = hub;
+    if (companion && port <= companion->nports)
+        targets[count++].hub = companion;
+    for (int i = 0; i < count; i++) {
+        rc = libusb_open(targets[i].hub->dev, &targets[i].handle);
+        if (rc < 0)
+            goto cleanup;
+    }
+
+    if (action == POWER_KEEP) {
+        rc = read_port_info(state, hub, targets[0].handle, port, info, describe_device);
+    } else if (action == POWER_CYCLE) {
+        rc = set_target_power(state, targets, count, port, POWER_OFF);
+        if (rc == 0)
+            sleep_ms(delay_ms);
+        int on_rc = set_target_power(state, targets, count, port, POWER_ON);
+        if (rc == 0)
+            rc = on_rc;
+    } else {
+        rc = set_target_power(state, targets, count, port, action);
+    }
+
+cleanup:
+    for (int i = 0; i < count; i++) {
+        if (targets[i].handle)
+            libusb_close(targets[i].handle);
+    }
+    free_scan(state);
+    return rc;
+}
+
+int uhubctl_get_port_power(const char *location, int port, uhubctl_port_power *power)
+{
+    if (!power)
+        return LIBUSB_ERROR_INVALID_PARAM;
+
+    uhubctl_port_status status;
+    int rc = uhubctl_get_port_status(location, port, &status);
+    if (rc == 0)
+        *power = status.power;
+    return rc;
+}
+
+int uhubctl_get_port_status(const char *location, int port, uhubctl_port_status *status)
+{
+    if (!status)
+        return LIBUSB_ERROR_INVALID_PARAM;
+
+    uhubctl_port_info info;
+    int rc = operate_on_port(location, port, POWER_KEEP, 0, &info, 0);
+    if (rc == 0)
+        *status = info.status;
+    return rc;
+}
+
+int uhubctl_get_port_info(const char *location, int port, uhubctl_port_info *info)
+{
+    if (!info)
+        return LIBUSB_ERROR_INVALID_PARAM;
+    return operate_on_port(location, port, POWER_KEEP, 0, info, 1);
+}
+
+int uhubctl_set_port_power(const char *location, int port, uhubctl_port_power power)
+{
+    if (power != UHUBCTL_PORT_POWER_OFF && power != UHUBCTL_PORT_POWER_ON)
+        return LIBUSB_ERROR_INVALID_PARAM;
+    return operate_on_port(location, port, power == UHUBCTL_PORT_POWER_ON ? POWER_ON : POWER_OFF, 0, NULL, 0);
+}
+
+int uhubctl_cycle_port_power(const char *location, int port, int delay_ms)
+{
+    if (delay_ms < 0)
+        return LIBUSB_ERROR_INVALID_PARAM;
+    return operate_on_port(location, port, POWER_CYCLE, delay_ms, NULL, 0);
+}
+#endif
